@@ -12,11 +12,11 @@
 
 ## 기술 스택
 
-- **언어**: Python 3.11
-- **라이브러리**: PyTorch, librosa, numpy, pandas, matplotlib, seaborn, scikit-learn, timm
+- **언어**: Python 3.13
+- **라이브러리**: PyTorch, librosa, numpy, pandas, matplotlib, seaborn, scikit-learn, timm, h5py, cv2
 - **환경**: VSCode + Jupyter Notebook
-- **가상환경**: conda `birdclef` 환경
-- **활성화**: `conda activate birdclef`
+- **가상환경**: `venv/bird` (python -m venv venv/bird)
+- **활성화**: `source venv/bird/bin/activate`
 
 ---
 
@@ -42,25 +42,35 @@ STEP 3. EDA 근거로 전처리 ✅ 완료
   → output/unlabeled_files.csv
 
 STEP 4. 학습 데이터셋 구성 ✅ 완료
-  학습 데이터 ① : train_audio_train.csv (stratified split 80%)
+  학습 데이터 ① : train_audio_train.csv (stratified split 80%, rare 종 ≤5 전부 train)
   학습 데이터 ② : labels_preprocessed.csv 전체 (soundscapes, val 미사용)
-  val : train_audio_val.csv (stratified split 20%, rare 종 ≤5 제외)
+  val : train_audio_val.csv (stratified split 20%, rare 종 제외)
   PyTorch Dataset 클래스 정의 (TrainAudioDataset / SoundscapesDataset)
+  → src/dataset.py
 
-STEP 5. 전처리 (오디오 → 이미지) ← 현재 진행 중
-  librosa → 멜 스펙트로그램 변환 (128×313)
-  NumPy 0~1 정규화
-  5초 슬라이딩 윈도우 청크 분할 (iNat 짧은 파일 → zero-padding)
-  5초 구간 선택 전략: 중간 5초 기준, rare 종은 랜덤
-  오디오 노이즈 제거 (Silero-VAD, human speech 제거)
-  torch.utils.data.DataLoader 구성
+STEP 5. 전처리 (오디오 → 스펙트로그램) ✅ 완료
+  librosa 오디오 로드 (sr=32000, mono=True)
+  peak normalization (소스 간 볼륨 차이 해결)
+  5초 구간 선택: 일반 종 중간 5초 / rare 종 랜덤 5초
+  zero-padding (5초 미만 청크, iNat 1,144개)
+  Silero-VAD (human speech 제거)
+  멜 스펙트로그램 변환 (n_fft=1024, hop_length=64, n_mels=128, fmin=40, fmax=15000)
+  log-mel 변환 (power_to_db, top_db=80)
+  mean/std 정규화
+  resize → (224, 224)
+  hdf5 사전 저장 (일반 종 + soundscapes, rare 종은 실시간 변환)
+  → output/spectrograms.hdf5 (~6.9GB)
 
-STEP 6. 1차 학습 (PyTorch ResNet50)
-  timm 라이브러리 ResNet50 백본
-  멀티라벨 분류: BinaryCrossentropy + Adam
+── 1사이클 (ResNet50 베이스라인) ──────────────────────────
+
+STEP 6. 1차 학습 (PyTorch ResNet50) ← 다음
+  timm ResNet50 (pretrained=True, full fine-tuning)
+  Differential Learning Rate (backbone 1e-4 / FC 1e-3)
+  CosineAnnealingLR + warmup
+  BCE + Adam + Weight Decay
   ConcatDataset(TrainAudioDataset + SoundscapesDataset) → DataLoader
-  val ROC-AUC 기준 best_model.pth 저장
-  결과 보고 후 EfficientNet-B0으로 업그레이드 예정
+  Early Stopping (val ROC-AUC 기준)
+  best_model.pth 저장
 
 STEP 7. Pseudo-label 생성
   라벨 없는 soundscape 구간 (unlabeled_files.csv, 10,592개 파일)
@@ -72,6 +82,12 @@ STEP 8. 2차 학습
 STEP 9. 예측 및 제출
   test_soundscapes/ → 5초 분할 → 234종 확률
   sample_submission.csv 형식 맞춰 submission.csv 제출
+  → 결과 확인
+
+── 2사이클 (EfficientNet-B0 업그레이드) ─────────────────────
+
+  1사이클 결과 확인 후 EfficientNet-B0으로 모델 교체
+  STEP 6~9 반복
 ```
 
 ---
@@ -79,9 +95,9 @@ STEP 9. 예측 및 제출
 ## 모델 구조 (확정)
 
 ```
-입력: 멜 스펙트로그램 (1채널, 128×313)
+입력: 멜 스펙트로그램 (1채널, 224×224)
   ↓
-ResNet50 백본 (timm, pretrained=True)
+ResNet50 백본 (timm, pretrained=True, full fine-tuning)
   ↓
 Global Average Pooling
   ↓
@@ -91,10 +107,28 @@ FC Layer → Dense(234) + Sigmoid
 
 손실함수: BinaryCrossentropy (BCE)
 옵티마이저: Adam
+  - backbone lr: 1e-4
+  - FC layer lr: 1e-3
+스케줄러: CosineAnnealingLR + warmup
 ```
 
-> 1차 학습: ResNet50 베이스라인
-> 결과 확인 후 EfficientNet-B0(timm)으로 업그레이드 예정
+> 1사이클: ResNet50 베이스라인 (STEP 6~9 완료 후)
+> 2사이클: EfficientNet-B0으로 모델 교체 후 STEP 6~9 반복
+
+---
+
+## 스펙트로그램 파라미터 (확정)
+
+| 파라미터 | 값 |
+|----------|-----|
+| sr | 32000 |
+| n_fft | 1024 |
+| hop_length | 64 |
+| n_mels | 128 |
+| fmin | 40 |
+| fmax | 15000 |
+| top_db | 80 |
+| target_shape | (224, 224) |
 
 ---
 
@@ -132,7 +166,7 @@ primary_label : 종 ID들 (';' 로 구분된 멀티라벨)
 
 ## 전처리 결과 (STEP 3 완료)
 
-### train_preprocessed.csv 주요 내용
+### train_preprocessed.csv
 - XC rating < 3.0 제거 후 최종 통합
 - iNat rating=0 전체 유지 (iNat 정책상 0, 저품질 아님)
 - secondary_labels 파싱 완료 (ast.literal_eval)
@@ -140,7 +174,7 @@ primary_label : 종 ID들 (';' 로 구분된 멀티라벨)
 - filepath / collection / rating / duration_sec 컬럼 포함
 - train에 존재하는 종: 206종 (taxonomy 234종 중 28종 미존재 — 정상)
 
-### labels_preprocessed.csv 주요 내용
+### labels_preprocessed.csv
 - 중복 제거 완료: 1,478행 → 739행
 - primary_label ';' 파싱 완료
 - multi_hot_vector 생성 완료
@@ -151,67 +185,44 @@ primary_label : 종 ID들 (';' 로 구분된 멀티라벨)
 
 ---
 
-## 데이터셋 구성 전략 (STEP 4)
+## 데이터셋 구성 결과 (STEP 4 완료)
 
-```
-train_audio
-  → rare 종(파일 수 ≤ 5) 전부 train 강제 배정
-  → 나머지 primary_label 기준 stratified split (80/20)
-  → train_audio_train.csv / train_audio_val.csv
+| 구분 | 파일 수 |
+|------|---------|
+| train_audio 일반 종 (train) | 26,979개 |
+| train_audio rare 종 (train, ≤5) | 72개 (22종) |
+| train_audio val | 6,750개 |
+| soundscapes labeled (train only) | 739개 구간 |
+| hdf5 저장 대상 | 34,468개 |
 
-soundscapes labeled (labels_preprocessed.csv)
-  → 739개 전체 train only (val 미사용)
-  → 이유: 사이트 단위 분할 시 val이 너무 적어짐
-
-val
-  → train_audio val split만 사용
-```
+- rare 종 기준: 파일 수 ≤ 5 (22종, 72개)
+- val에 rare 종 없음 → val은 항상 hdf5에서 로드
+- ConcatDataset 구성: TrainAudioDataset + SoundscapesDataset
 
 ---
 
 ## EDA 완료 현황
 
 ### ✅ train_soundscapes_labels EDA 완료
-
-**결과 요약**
 - 전체 1478개 구간 (중복 포함) → 실제 고유 구간 739개
-- 66개 파일 전부 중복 상태 (labels.csv 전체가 두 번 concat된 것으로 추정)
 - 멀티 종 구간 89.4% → BCE Loss + Sigmoid 전략 확정
-- 클래스 불균형 심각 (333배 차이) → 가중치 부여 필요
-- taxonomy 매칭 100% → species2idx 생성 안전
+- 클래스 불균형 심각 (333배 차이)
+- taxonomy 매칭 100%
 
 ### ✅ train_soundscapes EDA 완료
-
-**결과 요약**
-- 전체 파일: 10,658개 (모두 60초, 파일당 12개 5초 청크 가능)
-- 고유 사이트: 23개 (S01~S23)
-- S22 압도적 (3,383개), S01/S02 각 2000개 이상, 나머지 대부분 100개 미만
-- 계절 편향: 우기(5~8월) 데이터 130개뿐
-- 시간대 편향: 낮(5~16시) 172개뿐, 야간/새벽/저녁 위주
+- 전체 파일: 10,658개 (모두 60초)
+- 고유 사이트: 23개 (S01~S23), S22 압도적 (3,383개)
 - S01, S02 전체가 pseudo-label 대상 (4,846개)
-- 중복 없음, 모든 파일 정확히 60초
 
-### ✅ taxonomy_eda 완료 (팀원 작성)
-
-**결과 요약**
+### ✅ taxonomy_eda 완료 (팀원)
 - taxonomy 234종 중 train에 존재하는 건 206종
-- 28종은 학습 샘플 없음 → train_soundscapes labels에서만 등장 가능
 - class 분포: Aves 162종, Amphibia 35종, Insecta 28종, Mammalia 8종, Reptilia 1종
 
-### ✅ train_audio_eda 완료 (팀원 작성)
+### ✅ train_audio_eda 완료 (팀원)
+- iNat 중앙값 duration 14.9초 → STEP 5 zero-padding 처리
 
-**결과 요약**
-- soundfile.info로 헤더만 읽어 빠르게 메타데이터 확인
-- 클래스별 파일 수, 오디오 길이, 샘플레이트, 채널 확인
-- iNat 중앙값 duration 14.9초 (짧음) → STEP 5에서 zero-padding 처리
-
-### ✅ train_csv_eda 완료 (팀원 작성)
-
-**결과 요약**
-- 35,549행 × 15컬럼
-- XC: 23,043개 (269시간, 중앙값 25.8초, 평균 rating 4.0)
-- iNat: 12,506개 (75시간, 중앙값 14.9초, rating 모두 0)
-- 파일명과 primary_label 폴더명 100% 일치
+### ✅ train_csv_eda 완료 (팀원)
+- XC: 23,043개 (평균 rating 4.0) / iNat: 12,506개 (rating 모두 0)
 
 ---
 
@@ -219,37 +230,34 @@ val
 
 ```
 birdclef-2026/
-├── data/                          # 캐글 데이터 (gitignore)
+├── data/                        # 캐글 데이터 (gitignore)
 ├── notebooks/
-│   ├── step_01_class_mapping/
-│   │   └── 01_species_mapping.ipynb      ✅ 완료
-│   ├── step_02_eda/
-│   │   ├── taxonomy_eda.ipynb            ✅ 완료 (팀원)
-│   │   ├── train_audio_eda.ipynb         ✅ 완료 (팀원)
-│   │   ├── train_csv_eda.ipynb           ✅ 완료 (팀원)
-│   │   ├── train_soundscapes_eda.ipynb   ✅ 완료 (동현)
-│   │   └── train_soundscapes_labels_eda.ipynb ✅ 완료 (동현)
-│   ├── step_03_preprocessing/
-│   │   └── 03_preprocessing.ipynb        ✅ 완료
-│   ├── step_04_dataset/
-│   │   └── 04_dataset.ipynb              ✅ 완료
+│   ├── taxonomy_eda.ipynb               ✅ 완료 (팀원)
+│   ├── train_audio_eda.ipynb            ✅ 완료 (팀원)
+│   ├── train_csv_eda.ipynb              ✅ 완료 (팀원)
+│   ├── train_soundscapes_eda.ipynb      ✅ 완료 (동현)
+│   ├── train_soundscapes_labels_eda.ipynb ✅ 완료 (동현)
+│   ├── 03_preprocessing.ipynb          ✅ 완료 (동현)
+│   ├── 04_dataset.ipynb                ✅ 완료 (동현)
+│   ├── 05_audio_preprocessing.ipynb    ✅ 완료 (동현)
 │   └── artifacts/
-│       └── train_audio_metadata.csv      ✅ 완료 (EDA 산출물)
+│       └── train_audio_metadata.csv    ✅ 완료 (EDA 산출물)
 ├── output/
-│   ├── train_preprocessed.csv           ✅ 완료 (STEP 3)
-│   ├── labels_preprocessed.csv          ✅ 완료 (STEP 3)
-│   ├── unlabeled_files.csv              ✅ 완료 (STEP 3)
-│   ├── train_audio_train.csv            ✅ 완료 (STEP 4)
-│   ├── train_audio_val.csv              ✅ 완료 (STEP 4)
+│   ├── train_preprocessed.csv          ✅ 완료
+│   ├── labels_preprocessed.csv         ✅ 완료
+│   ├── unlabeled_files.csv             ✅ 완료
+│   ├── train_audio_train.csv           ✅ 완료
+│   ├── train_audio_val.csv             ✅ 완료
+│   ├── spectrograms.hdf5               ✅ 완료 (~6.9GB)
 │   └── figures/
-│       ├── step03_*.png                 ✅ 그래프 3개
-│       ├── step04_*.png                 ✅ 그래프 4개
-│       ├── train_soundscapes/           ✅ 그래프 6개
-│       └── train_soundscapes_labels/    ✅ 그래프 7개
+│       ├── train_soundscapes/          ✅ 그래프 6개
+│       └── train_soundscapes_labels/   ✅ 그래프 7개
 ├── src/
-│   ├── species_map.py                   ✅ 완료 (STEP 1)
-│   ├── dataset.py                       ✅ 완료 (STEP 4)
-│   └── train.py                         ⬜ STEP 6
+│   ├── species_map.py                  ✅ 완료 (STEP 1)
+│   ├── preprocessing.py                ✅ 완료 (STEP 3)
+│   ├── dataset.py                      ✅ 완료 (STEP 4/5)
+│   └── train.py                        ⬜ STEP 6
+├── venv/bird/               # 가상환경 (gitignore)
 ├── .gitignore
 └── requirements.txt
 ```
@@ -268,15 +276,15 @@ main ← 완성된 코드
 
 ## 다음 할 일
 
-1. **STEP 5 오디오 전처리**
-   - 멜 스펙트로그램 변환 (128×313)
-   - 정규화 (0~1)
-   - 5초 청크 분할 + zero-padding
-   - 5초 구간 선택 전략 (중간 5초 기준)
-   - Silero-VAD 노이즈 제거
-   - DataLoader 구성
-2. **STEP 6 ResNet50 학습**
-   - timm ResNet50 베이스라인
-   - BCE + Adam
-   - val ROC-AUC 모니터링
-   - best_model.pth 저장
+1. **STEP 5 검증 완료** (진행 중)
+   - hdf5 검증 셀 7개 전부 ✅ 확인
+2. **STEP 6~9 (1사이클) ResNet50**
+   - timm ResNet50 (pretrained=True, full fine-tuning)
+   - Differential Learning Rate (backbone 1e-4 / FC 1e-3)
+   - CosineAnnealingLR + warmup (1~3 epoch)
+   - BCE + Adam + Weight Decay (1e-4)
+   - Early Stopping (val ROC-AUC 기준)
+   - Pseudo-label 생성 → 2차 학습 → 제출
+3. **STEP 6~9 (2사이클) EfficientNet-B0**
+   - 1사이클 결과 확인 후 모델 교체
+   - STEP 6~9 반복
