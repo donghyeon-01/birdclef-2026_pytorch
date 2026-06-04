@@ -60,3 +60,6 @@ kaggle.json
 # 가상환경
 venv/
 .venv/
+
+# Claude Code
+.claude/
